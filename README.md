@@ -25,6 +25,11 @@ A caption badge is shown at the bottom of an image when its filename begins with
 | `$golden_gate.jpg` | `golden gate`  |
 | `sunset.jpg`       | _(no caption)_ |
 
+Long captions are fitted automatically: the font shrinks from `caption_font_size`
+down to `caption_min_font_size`, and the text wraps onto up to `caption_max_lines`
+lines. A caption too long even for that is truncated with an ellipsis, so it is
+never clipped by the edge of the bar.
+
 ## Controls
 
 | Key           | Action            |

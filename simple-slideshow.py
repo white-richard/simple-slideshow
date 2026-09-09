@@ -16,7 +16,10 @@ class Config:
     rotation_seconds: float = 10
     shuffle: bool = True
     transition_duration: float = 0.8
-    caption_font_size: int = 64
+    caption_font_size: int = 64  # Upper bound; long captions shrink toward the minimum
+    caption_min_font_size: int = 28
+    caption_max_lines: int = 3
+    caption_side_padding: int = 60  # Space kept clear at each end of the caption bar
     background_blur_radius: int = 30
     supported_ext: frozenset = field(
         default_factory=lambda: frozenset({".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"})
@@ -68,31 +71,114 @@ def build_background(
     return bg.convert("RGBA")
 
 
-def build_caption_surface(text: str, screen_w: int, font_size: int) -> pygame.Surface:
-    """Render caption as a full-width frosted bar flush to the bottom."""
-    pad_y = 18
-
+def load_caption_font(font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load the caption font at font_size, falling back through candidates."""
+    font_dir = Path(__file__).parent / "fonts"
     font_candidates = [
-        str(Path(__file__).parent / "fonts" / "IBMPlexSans-Bold.ttf"),
+        str(font_dir / "IBMPlexSans-Bold.ttf"),
+        str(font_dir / "IBMPlexSans-Regular.ttf"),
         "IBMPlexSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
     ]
-    pil_font = None
     for candidate in font_candidates:
         try:
-            pil_font = ImageFont.truetype(candidate, font_size)
-            break
+            return ImageFont.truetype(candidate, font_size)
         except OSError:
             continue
-    if pil_font is None:
-        pil_font = ImageFont.load_default()
+    return ImageFont.load_default()
 
-    dummy = Image.new("RGBA", (1, 1))
-    bbox = ImageDraw.Draw(dummy).textbbox((0, 0), text, font=pil_font)
-    text_w, text_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
 
-    bar_h = text_h + pad_y * 2
+def line_height(draw: ImageDraw.ImageDraw, font) -> int:
+    """Baseline-to-baseline distance for font, so every line gets equal spacing."""
+    try:
+        ascent, descent = font.getmetrics()
+        return ascent + descent
+    except AttributeError:  # bitmap fallback font has no metrics
+        return draw.textbbox((0, 0), "Ag", font=font)[3]
+
+
+def wrap_words(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str] | None:
+    """Wrap text on word boundaries; None if any single word is wider than max_width."""
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        if draw.textlength(word, font=font) > max_width:
+            return None
+        candidate = f"{current} {word}" if current else word
+        if draw.textlength(candidate, font=font) <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def wrap_anywhere(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+    """Wrap text, breaking mid-word when a word is too wide to fit on its own line."""
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        candidate = f"{current} {word}" if current else word
+        if draw.textlength(candidate, font=font) <= max_width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+            current = ""
+        for char in word:
+            if draw.textlength(current + char, font=font) <= max_width:
+                current += char
+            else:
+                if current:
+                    lines.append(current)
+                current = char
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def ellipsize(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> str:
+    """Trim text until it plus a trailing ellipsis fits within max_width."""
+    suffix = "..."
+    while text and draw.textlength(text + suffix, font=font) > max_width:
+        text = text[:-1]
+    return text.rstrip() + suffix
+
+
+def layout_caption(
+    draw: ImageDraw.ImageDraw, text: str, max_width: int, config: Config
+) -> tuple[object, list[str]]:
+    """Pick the largest font size at which text fits within max_width and the line budget."""
+    min_size = min(config.caption_min_font_size, config.caption_font_size)
+    for size in range(config.caption_font_size, min_size - 1, -2):
+        font = load_caption_font(size)
+        lines = wrap_words(draw, text, font, max_width)
+        if lines is not None and len(lines) <= config.caption_max_lines:
+            return font, lines
+
+    # Nothing fits cleanly (e.g. one very long unbroken word): break mid-word and
+    # truncate at the line budget so the caption is never cut off by the bar edge.
+    font = load_caption_font(min_size)
+    lines = wrap_anywhere(draw, text, font, max_width)
+    if len(lines) > config.caption_max_lines:
+        lines = lines[: config.caption_max_lines]
+        lines[-1] = ellipsize(draw, lines[-1], font, max_width)
+    return font, lines
+
+
+def build_caption_surface(text: str, screen_w: int, config: Config) -> pygame.Surface:
+    """Render caption as a full-width frosted bar flush to the bottom."""
+    pad_y = 18
+    max_width = max(screen_w - config.caption_side_padding * 2, 1)
+
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    pil_font, lines = layout_caption(measure, text, max_width, config)
+    leading = line_height(measure, pil_font)
+
+    bar_h = leading * len(lines) + pad_y * 2
     # bar = Image.new("RGBA", (screen_w, bar_h), (18, 18, 28, 210))
     bar = Image.new("RGBA", (screen_w, bar_h), (40, 28, 16, 160))
 
@@ -100,10 +186,12 @@ def build_caption_surface(text: str, screen_w: int, font_size: int) -> pygame.Su
     bar.paste(Image.new("RGBA", (screen_w, 1), (255, 255, 255, 30)), (0, 0))
 
     draw = ImageDraw.Draw(bar)
-    text_x = (screen_w - text_w) // 2 - bbox[0]
-    text_y = pad_y - bbox[1]
-    draw.text((text_x + 1, text_y + 1), text, font=pil_font, fill=(0, 0, 0, 90))  # shadow
-    draw.text((text_x, text_y), text, font=pil_font, fill=(255, 255, 255, 245))
+    for i, line in enumerate(lines):
+        bbox = draw.textbbox((0, 0), line, font=pil_font)
+        text_x = (screen_w - (bbox[2] - bbox[0])) // 2 - bbox[0]
+        text_y = pad_y + i * leading
+        draw.text((text_x + 1, text_y + 1), line, font=pil_font, fill=(0, 0, 0, 90))  # shadow
+        draw.text((text_x, text_y), line, font=pil_font, fill=(255, 255, 255, 245))
 
     return pil_to_surface(bar)
 
@@ -126,16 +214,9 @@ class Slide:
 
         # Caption — only rendered when the filename starts with '$'
         if path.name.startswith("$"):
-            self.caption_surf = build_caption_surface(
-                self.caption, screen_w, config.caption_font_size
-            )
-            cap_rect = self.caption_surf.get_rect()
-            self.cap_x = (screen_w - cap_rect.width) // 2
-            self.cap_y = screen_h - cap_rect.height - 40
+            self.caption_surf = build_caption_surface(self.caption, screen_w, config)
         else:
             self.caption_surf = None
-            self.cap_x = 0
-            self.cap_y = 0
 
 
 class Slideshow:
