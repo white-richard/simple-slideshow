@@ -1,83 +1,99 @@
+"""Fullscreen photo slideshow with crossfades, captions and holiday themes."""
+
+import argparse
+import faulthandler
+import logging
 import math
+import os
 import random
-import sys
-import threading
 import time
-from dataclasses import dataclass, field
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import date
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import pygame
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+from decorations import Decorations
+from themes import THEMES, THEMES_BY_NAME, Theme, next_dates, theme_for
+
+APP_DIR = Path(__file__).resolve().parent
+LOG_FILE = APP_DIR / "slideshow.log"
+log = logging.getLogger("slideshow")
+
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
+WINDOWED_SIZE = (1280, 720)
+THEME_CHOICES = ("auto", "off", *THEMES_BY_NAME)
+
+# Missing, corrupt or oversized images
+IMAGE_ERRORS = (OSError, SyntaxError, ValueError, Image.DecompressionBombError)
 
 
 @dataclass
 class Config:
-    photos_dir: Path = field(default_factory=lambda: Path("photos"))  # Directory containing images
+    photos_dir: Path = Path("photos")
+    theme: str = "auto"  # "auto", "off" or a holiday name
+    holidays: tuple[Theme, ...] = THEMES  # Used by auto and the T key
+    demo: bool = False  # Step through the holidays
     rotation_seconds: float = 10
     shuffle: bool = True
     transition_duration: float = 0.8
-    caption_font_size: int = 64  # Upper bound; long captions shrink toward the minimum
+    caption_font_size: int = 64  # Shrinks to fit long captions
     caption_min_font_size: int = 28
     caption_max_lines: int = 3
-    caption_side_padding: int = 60  # Space kept clear at each end of the caption bar
+    caption_side_padding: int = 60
     background_blur_radius: int = 30
-    supported_ext: frozenset = field(
-        default_factory=lambda: frozenset({".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"})
-    )
 
 
-def scan_photos(config: Config) -> list[Path]:
-    """Return a sorted list of Paths for supported images."""
-    directory = config.photos_dir
+def scan_photos(directory: Path) -> list[Path]:
+    """Return a sorted list of the supported images in directory."""
     if not directory.is_dir():
-        print(f"[ERROR] Photos directory not found: {directory!r}")
-        sys.exit(1)
-    paths = [p for p in directory.iterdir() if p.suffix.lower() in config.supported_ext]
+        raise SystemExit(f"Photos directory not found: {directory} (set PHOTOS_DIR in .env)")
+    paths = [
+        p
+        for p in directory.iterdir()
+        if p.suffix.lower() in SUPPORTED_EXTENSIONS and not p.name.startswith(".")
+    ]
     if not paths:
-        print(f"[ERROR] No supported images found in {directory!r}")
-        sys.exit(1)
+        raise SystemExit(f"No supported images found in {directory}")
     return sorted(paths)
 
 
-def caption_from_path(path: Path) -> str:
-    """Derive a human-friendly caption from a file path."""
-    stem = path.stem.lstrip("$")
-    return stem.replace("_", " ").replace("-", " ")
-
-
-def pil_to_surface(img: Image.Image) -> pygame.Surface:
-    """Convert a PIL RGBA image to a pygame Surface."""
-    raw = img.tobytes("raw", "RGBA")
-    return pygame.image.fromstring(raw, img.size, "RGBA")
+def caption_from_path(path: Path) -> str | None:
+    """Return the caption for a photo, or None unless its filename starts with '$'."""
+    if not path.name.startswith("$"):
+        return None
+    return path.stem.lstrip("$").replace("_", " ").replace("-", " ")
 
 
 def fit_image(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
-    """Scale PIL image to fit target dimensions, preserving aspect ratio."""
-    img_w, img_h = img.size
-    scale = min(target_w / img_w, target_h / img_h)
-    new_w = int(img_w * scale)
-    new_h = int(img_h * scale)
-    return img.resize((new_w, new_h), Image.LANCZOS)
+    """Scale img to fit target dimensions, preserving aspect ratio."""
+    scale = min(target_w / img.width, target_h / img.height)
+    size = (max(int(img.width * scale), 1), max(int(img.height * scale), 1))
+    return img.resize(size, Image.LANCZOS)
 
 
 def build_background(
-    img: Image.Image, screen_w: int, screen_h: int, blur_radius: int
+    img: Image.Image, screen_w: int, screen_h: int, blur_radius: int, theme: Theme | None
 ) -> Image.Image:
     """Create a blurred, darkened version of img stretched to screen size."""
-    bg = img.convert("RGB").resize((screen_w, screen_h), Image.LANCZOS)
-    bg = bg.filter(ImageFilter.GaussianBlur(radius=blur_radius))
-    overlay = Image.new("RGB", (screen_w, screen_h), (0, 0, 0))
-    bg = Image.blend(bg, overlay, alpha=0.45)
-    return bg.convert("RGBA")
+    # Blur a quarter-size copy: same look, much faster
+    small = (max(screen_w // 4, 1), max(screen_h // 4, 1))
+    bg = img.convert("RGB").resize(small, Image.LANCZOS)
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=blur_radius / 4))
+    if theme:
+        bg = Image.blend(bg, Image.new("RGB", small, theme.tint), alpha=0.35)
+    bg = Image.blend(bg, Image.new("RGB", small), alpha=0.45)
+    return bg.resize((screen_w, screen_h), Image.BICUBIC).convert("RGBA")
 
 
 def load_caption_font(font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     """Load the caption font at font_size, falling back through candidates."""
-    font_dir = Path(__file__).parent / "fonts"
     font_candidates = [
-        str(font_dir / "IBMPlexSans-Bold.ttf"),
-        str(font_dir / "IBMPlexSans-Regular.ttf"),
-        "IBMPlexSans-Bold.ttf",
+        str(APP_DIR / "fonts" / "IBMPlexSans-Regular.ttf"),
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
     ]
@@ -159,8 +175,7 @@ def layout_caption(
         if lines is not None and len(lines) <= config.caption_max_lines:
             return font, lines
 
-    # Nothing fits cleanly (e.g. one very long unbroken word): break mid-word and
-    # truncate at the line budget so the caption is never cut off by the bar edge.
+    # Still too long: break mid-word and truncate
     font = load_caption_font(min_size)
     lines = wrap_anywhere(draw, text, font, max_width)
     if len(lines) > config.caption_max_lines:
@@ -169,278 +184,377 @@ def layout_caption(
     return font, lines
 
 
-def build_caption_surface(text: str, screen_w: int, config: Config) -> pygame.Surface:
-    """Render caption as a full-width frosted bar flush to the bottom."""
+def build_caption(text: str, screen_w: int, config: Config, theme: Theme | None) -> Image.Image:
+    """Render text as a full-width translucent bar."""
     pad_y = 18
     max_width = max(screen_w - config.caption_side_padding * 2, 1)
 
     measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    pil_font, lines = layout_caption(measure, text, max_width, config)
-    leading = line_height(measure, pil_font)
+    font, lines = layout_caption(measure, text, max_width, config)
+    leading = line_height(measure, font)
 
     bar_h = leading * len(lines) + pad_y * 2
-    # bar = Image.new("RGBA", (screen_w, bar_h), (18, 18, 28, 210))
-    bar = Image.new("RGBA", (screen_w, bar_h), (40, 28, 16, 160))
-
-    # Subtle 1px lighter top edge to separate bar from image
-    bar.paste(Image.new("RGBA", (screen_w, 1), (255, 255, 255, 30)), (0, 0))
-
+    bar = Image.new("RGBA", (screen_w, bar_h), theme.bar_color if theme else (40, 28, 16, 160))
     draw = ImageDraw.Draw(bar)
+
+    if theme:
+        draw.rectangle((0, 0, screen_w, 2), fill=(*theme.accent, 255))
+    else:
+        draw.rectangle((0, 0, screen_w, 0), fill=(255, 255, 255, 30))
+
     for i, line in enumerate(lines):
-        bbox = draw.textbbox((0, 0), line, font=pil_font)
+        bbox = draw.textbbox((0, 0), line, font=font)
         text_x = (screen_w - (bbox[2] - bbox[0])) // 2 - bbox[0]
         text_y = pad_y + i * leading
-        draw.text((text_x + 1, text_y + 1), line, font=pil_font, fill=(0, 0, 0, 90))  # shadow
-        draw.text((text_x, text_y), line, font=pil_font, fill=(255, 255, 255, 245))
+        draw.text((text_x + 1, text_y + 1), line, font=font, fill=(0, 0, 0, 90))  # shadow
+        draw.text((text_x, text_y), line, font=font, fill=(255, 255, 255, 245))
 
-    return pil_to_surface(bar)
+    return bar
 
 
-class Slide:
-    def __init__(self, path: Path, screen_w: int, screen_h: int, config: Config):
-        self.path = path
-        self.caption = caption_from_path(path)
+def build_demo_label(theme: Theme, holidays: tuple[Theme, ...]) -> Image.Image:
+    """Render a badge such as '13/18  halloween  (Oct 1 - Oct 31, 2027)'."""
+    text = f"{holidays.index(theme) + 1}/{len(holidays)}  {theme.name}"
+    dates = next_dates(theme, date.today())
+    if dates:
+        first, last = dates
+        text += f"  ({first:%b} {first.day} - {last:%b} {last.day}, {last.year})"
+    font = load_caption_font(30)
+    left, top, right, bottom = font.getbbox(text)
+    label = Image.new("RGBA", (int(right - left) + 32, int(bottom - top) + 24), (0, 0, 0, 190))
+    ImageDraw.Draw(label).text((16 - left, 12 - top), text, font=font, fill="white")
+    return label
 
-        pil_img = Image.open(path).convert("RGBA")
 
-        # Background layer
-        bg_pil = build_background(pil_img, screen_w, screen_h, config.background_blur_radius)
-        self.background = pil_to_surface(bg_pil)
+def render_slide(
+    path: Path, size: tuple[int, int], theme: Theme | None, config: Config
+) -> Image.Image:
+    """Compose background, photo and caption into one screen-sized image."""
+    screen_w, screen_h = size
+    with Image.open(path) as source:
+        photo = ImageOps.exif_transpose(source).convert("RGBA")
 
-        # Foreground (fitted) layer
-        fg_pil = fit_image(pil_img, screen_w, screen_h)
-        self.foreground = pil_to_surface(fg_pil)
-        self.fg_rect = self.foreground.get_rect(center=(screen_w // 2, screen_h // 2))
-
-        # Caption — only rendered when the filename starts with '$'
-        if path.name.startswith("$"):
-            self.caption_surf = build_caption_surface(self.caption, screen_w, config)
-        else:
-            self.caption_surf = None
+    slide = build_background(photo, screen_w, screen_h, config.background_blur_radius, theme)
+    fitted = fit_image(photo, screen_w, screen_h)
+    slide.alpha_composite(fitted, ((screen_w - fitted.width) // 2, (screen_h - fitted.height) // 2))
+    caption = caption_from_path(path)
+    if caption:
+        bar = build_caption(caption, screen_w, config, theme)
+        slide.alpha_composite(bar, (0, max(screen_h - bar.height, 0)))
+    return slide.convert("RGB")
 
 
 class Slideshow:
     def __init__(self, config: Config | None = None):
         self.config = config or Config()
+        self.paths = scan_photos(self.config.photos_dir)
+        if self.config.shuffle:
+            random.shuffle(self.paths)
 
+        # Stay up when a popup takes the focus
+        os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
         pygame.init()
         pygame.display.set_caption("Slideshow")
-
         info = pygame.display.Info()
-        self.screen_w, self.screen_h = info.current_w, info.current_h
-        self.fullscreen = True
-        self.screen = pygame.display.set_mode((self.screen_w, self.screen_h), pygame.FULLSCREEN)
-        pygame.mouse.set_visible(False)
-
+        self.fullscreen_size = (info.current_w, info.current_h)
+        self.fullscreen = False
+        self._toggle_fullscreen()
         self.clock = pygame.time.Clock()
 
-        # Image list
-        all_paths = scan_photos(self.config)
-        if self.config.shuffle:
-            random.shuffle(all_paths)
-        self.paths = all_paths
-        self.index = 0
-
-        # State
-        self.paused = False
-        self.running = True
-
-        # Transition state
-        self.transitioning = False
-        self.transition_start = 0.0
-        self.current_slide: Slide | None = None
-        self.next_slide: Slide | None = None
-        self.alpha = 255  # alpha of current slide (255 = fully visible)
-
-        # Slide timer
-        self.slide_start = time.time()
-
-        # Load first slide
-        self.current_slide = self._load_slide(self.index)
-        # Pre-load next in background
-        self._preload_thread: threading.Thread | None = None
-        self._preloaded: Slide | None = None
-        self._start_preload(self._next_index())
-
-    def _next_index(self, step: int = 1) -> int:
-        return (self.index + step) % len(self.paths)
-
-    def _prev_index(self) -> int:
-        return (self.index - 1) % len(self.paths)
-
-    def _load_slide(self, idx: int) -> Slide | None:
-        path = self.paths[idx]
-        try:
-            return Slide(path, self.screen_w, self.screen_h, self.config)
-        except OSError:
-            print(f"[WARN] Could not load image, skipping: {path}")
-            self.paths.pop(idx)
-            return None
-
-    def _start_preload(self, idx: int):
-        def _load():
-            if idx < len(self.paths):
-                self._preloaded = self._load_slide(idx)
-
-        self._preload_thread = threading.Thread(target=_load, daemon=True)
-        self._preload_thread.start()
-
-    def _get_preloaded(self, expected_idx: int) -> Slide | None:
-        """Return preloaded slide if it matches, else load synchronously."""
-        if self._preload_thread:
-            self._preload_thread.join(timeout=5)
-        if self._preloaded is not None:
-            return self._preloaded
-        if expected_idx < len(self.paths):
-            return self._load_slide(expected_idx)
-        return None
-
-    def _begin_transition(self, target_index: int):
-        """Start a crossfade to the slide at target_index."""
-        if self.transitioning:
-            return
-        if not self.paths:
-            print("[ERROR] No images remaining.")
-            self.running = False
-            return
-
-        next_idx = target_index % len(self.paths)
-        if next_idx == self._next_index():
-            next_slide = self._get_preloaded(next_idx)
+        self.auto_theme = self.config.theme == "auto" and not self.config.demo
+        if self.config.demo:
+            self.theme = self.config.holidays[0]
+        elif self.auto_theme:
+            self.theme = theme_for(date.today(), self.config.holidays)
         else:
-            next_slide = self._load_slide(next_idx)
+            self.theme = THEMES_BY_NAME.get(self.config.theme)
+        self.demo_label: pygame.Surface | None = None
+        self.decorations: Decorations | None = None
 
-        # If the slide failed to load, skip ahead to the next one
-        if next_slide is None:
-            self._begin_transition(next_idx)
-            return
+        self.running = True
+        self.paused = False
+        self.index = -1
+        self.current: pygame.Surface | None = None
+        self.previous: pygame.Surface | None = None  # Set during a crossfade
+        self.transition_start = 0.0
+        self.slide_start = 0.0
 
-        self.next_slide = next_slide
-        self.transitioning = True
-        self.transition_start = time.time()
-        self.alpha = 255
+        # The next slide renders in the background; the key says which one it is
+        self._worker = ThreadPoolExecutor(max_workers=1)
+        self._preload_key: tuple | None = None
+        self._preload: Future[Image.Image] | None = None
 
-        # Queue up next preload
-        self._preloaded = None
-        self._start_preload((next_idx + 1) % len(self.paths))
-
-    def _finish_transition(self):
-        self.current_slide = self.next_slide
-        self.next_slide = None
-        self.transitioning = False
-        self.alpha = 255
-        self.index = self.paths.index(self.current_slide.path)  # type: ignore[union-attr]
-        self.slide_start = time.time()
+        self._rebuild_decorations()
+        self._go(+1)
 
     def run(self):
-        while self.running:
-            dt = self.clock.tick(60) / 1000.0
+        try:
+            while self.running:
+                animating = self.previous is not None or self.decorations is not None
+                dt = self.clock.tick(60 if animating else 20) / 1000
+                self._handle_events()
+                self._update(dt)
+                self._draw()
+        finally:
+            self._worker.shutdown(wait=False, cancel_futures=True)
+            pygame.quit()
 
-            self._handle_events()
-            self._update(dt)
-            self._draw()
+    # Slides
 
-        pygame.quit()
+    def _slide_key(self, path: Path) -> tuple:
+        return path, self.screen.get_size(), self.theme
+
+    def _load(self, path: Path) -> pygame.Surface | None:
+        """Return the slide for path, using the preloaded one if it matches."""
+        key = self._slide_key(path)
+        try:
+            if self._preload and self._preload_key == key:
+                preload, self._preload, self._preload_key = self._preload, None, None
+                image = preload.result()
+            else:
+                image = render_slide(*key, self.config)
+        except IMAGE_ERRORS as error:
+            log.warning("Could not load image, skipping: %s (%s)", path, error)
+            return None
+        return pygame.image.fromstring(image.tobytes(), image.size, "RGB").convert()
+
+    def _preload_next(self):
+        key = self._slide_key(self.paths[(self.index + 1) % len(self.paths)])
+        if key != self._preload_key:
+            if self._preload:
+                self._preload.cancel()
+            self._preload_key = key
+            self._preload = self._worker.submit(render_slide, *key, self.config)
+
+    def _go(self, step: int):
+        """Crossfade to the next (+1) or previous (-1) photo, dropping any that won't load."""
+        if self.current and len(self.paths) == 1:
+            self.slide_start = time.monotonic()
+            return
+
+        before = self.index, list(self.paths)
+        while self.paths:
+            target = (self.index + step) % len(self.paths)
+            slide = self._load(self.paths[target])
+            if slide:
+                break
+            self.paths.pop(target)
+            if target < self.index or (target == self.index and step > 0):
+                self.index -= 1
+        else:
+            if self.current is None:
+                log.error("None of the photos could be loaded")
+                self.running = False
+            else:  # Folder dropped out? Keep this photo up and retry
+                log.warning("No photos can be loaded right now; will try again")
+                self.index, self.paths = before
+                self.slide_start = time.monotonic()
+            return
+
+        self.index = target
+        self.previous, self.current = self.current, slide
+        self.transition_start = self.slide_start = time.monotonic()
+        self._preload_next()
+
+    def _refresh(self):
+        """Re-render everything on screen after the theme or window size changes."""
+        self.previous = None
+        self._rebuild_decorations()
+        self.current = self._load(self.paths[self.index])
+        if self.current:
+            self._preload_next()
+        else:  # File is gone
+            self._go(+1)
+
+    # Themes
+
+    def _rebuild_decorations(self):
+        size = self.screen.get_size()
+        self.decorations = Decorations(self.theme, *size) if self.theme else None
+        if self.config.demo:
+            label = build_demo_label(self.theme, self.config.holidays)
+            self.demo_label = pygame.image.fromstring(label.tobytes(), label.size, "RGBA")
+
+    def _set_theme(self, theme: Theme | None):
+        if theme != self.theme:
+            self.theme = theme
+            self._refresh()
+
+    def _cycle_theme(self):
+        self.auto_theme = False
+        choices = [*self.config.holidays]
+        if not self.config.demo:
+            choices.insert(0, None)
+        position = choices.index(self.theme) if self.theme in choices else 0
+        self._set_theme(choices[(position + 1) % len(choices)])
+
+    # Main loop
 
     def _handle_events(self):
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
+                log.info("Closing: the system asked the window to close")
                 self.running = False
-
+            elif event.type == pygame.WINDOWFOCUSLOST:
+                log.info("Another window took the focus")
+            elif event.type == pygame.WINDOWMINIMIZED:
+                log.info("The window was minimized")
             elif event.type == pygame.KEYDOWN:
-                key = event.key
+                self._handle_key(event.key)
 
-                if key in (pygame.K_ESCAPE, pygame.K_q):
-                    self.running = False
-
-                elif key in (pygame.K_RIGHT, pygame.K_SPACE):
-                    self._advance(+1)
-
-                elif key == pygame.K_LEFT:
-                    self._advance(-1)
-
-                elif key == pygame.K_p:
-                    self.paused = not self.paused
-                    if not self.paused:
-                        self.slide_start = time.time()  # reset timer on resume
-
-                elif key == pygame.K_f:
-                    self._toggle_fullscreen()
-
-    def _advance(self, direction: int):
-        if self.transitioning:
-            # Jump immediately to destination
-            self._finish_transition()
-        target = self._next_index() if direction > 0 else self._prev_index()
-        self._begin_transition(target)
+    def _handle_key(self, key: int):
+        if key in (pygame.K_ESCAPE, pygame.K_q):
+            log.info("Closing: %s was pressed", pygame.key.name(key))
+            self.running = False
+        elif key in (pygame.K_RIGHT, pygame.K_SPACE):
+            self._go(+1)
+        elif key == pygame.K_LEFT:
+            self._go(-1)
+        elif key == pygame.K_p:
+            self.paused = not self.paused
+            self.slide_start = time.monotonic()
+        elif key == pygame.K_f:
+            self._toggle_fullscreen()
+        elif key == pygame.K_t:
+            self._cycle_theme()
+            self.slide_start = time.monotonic()
 
     def _toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
         if self.fullscreen:
-            self.screen = pygame.display.set_mode((self.screen_w, self.screen_h), pygame.FULLSCREEN)
-            pygame.mouse.set_visible(False)
+            self.screen = pygame.display.set_mode(self.fullscreen_size, pygame.FULLSCREEN)
         else:
-            self.screen = pygame.display.set_mode((1280, 720), pygame.RESIZABLE)
-            pygame.mouse.set_visible(True)
+            self.screen = pygame.display.set_mode(WINDOWED_SIZE, pygame.RESIZABLE)
+        pygame.mouse.set_visible(not self.fullscreen)
 
     def _update(self, dt: float):
-        now = time.time()
+        if not self.running:
+            return
 
-        # Auto-advance
+        self.screen = pygame.display.get_surface()
+        if self.current.get_size() != self.screen.get_size():
+            self._refresh()
+            if not self.running:
+                return
+
+        now = time.monotonic()
+        if self.previous and now - self.transition_start >= self.config.transition_duration:
+            self.previous = None
         if (
             not self.paused
-            and not self.transitioning
-            and (now - self.slide_start) >= self.config.rotation_seconds
+            and now - self.slide_start
+            >= self.config.rotation_seconds + self.config.transition_duration
         ):
-            self._begin_transition(self._next_index())
+            if self.config.demo:  # Same photo, next theme
+                self._cycle_theme()
+                self.slide_start = time.monotonic()
+            else:
+                if self.auto_theme:
+                    self._set_theme(theme_for(date.today(), self.config.holidays))
+                self._go(+1)
 
-        # Progress transition
-        if self.transitioning:
-            elapsed = now - self.transition_start
-            progress = min(elapsed / self.config.transition_duration, 1.0)
-            # Ease in-out (sine)
-            eased = (1 - math.cos(progress * math.pi)) / 2
-            self.alpha = int(255 * (1 - eased))
-
-            if progress >= 1.0:
-                self._finish_transition()
+        if self.decorations:
+            self.decorations.update(min(dt, 0.1))
 
     def _draw(self):
-        sw, sh = self.screen.get_size()
-        self.screen.fill((0, 0, 0))
+        if not self.running:
+            return
+        if self.previous:
+            elapsed = time.monotonic() - self.transition_start
+            progress = min(elapsed / self.config.transition_duration, 1)
+            eased = (1 - math.cos(progress * math.pi)) / 2
+            self.screen.blit(self.previous, (0, 0))
+            self.current.set_alpha(int(255 * eased))
+        else:
+            self.current.set_alpha(None)
+        self.screen.blit(self.current, (0, 0))
 
-        if self.current_slide:
-            self._draw_slide(self.current_slide, self.alpha if self.transitioning else 255, sw, sh)
-
-        if self.transitioning and self.next_slide:
-            next_alpha = 255 - self.alpha
-            self._draw_slide(self.next_slide, next_alpha, sw, sh)
-
+        if self.decorations:
+            self.decorations.draw(self.screen)
+        if self.demo_label:
+            x = (self.screen.get_width() - self.demo_label.get_width()) // 2
+            self.screen.blit(self.demo_label, (x, self.screen.get_height() // 10))
         pygame.display.flip()
 
-    def _draw_slide(self, slide: Slide, alpha: int, sw: int, sh: int):
-        """Blit background, foreground, and caption with given alpha."""
-        tmp = pygame.Surface((sw, sh), pygame.SRCALPHA)
 
-        # Background
-        bg = slide.background.copy()
-        bg_scaled = pygame.transform.scale(bg, (sw, sh)) if bg.get_size() != (sw, sh) else bg
-        tmp.blit(bg_scaled, (0, 0))
+def parse_holidays(text: str) -> tuple[Theme, ...]:
+    """Parse a comma-separated list of holiday names; empty means all."""
+    names = {name.strip().lower() for name in text.split(",")} - {""}
+    unknown = names - THEMES_BY_NAME.keys()
+    if unknown:
+        raise ValueError(
+            f"unknown holiday in HOLIDAYS: {', '.join(sorted(unknown))}; "
+            f"choose from {', '.join(THEMES_BY_NAME)}"
+        )
+    return tuple(theme for theme in THEMES if theme.name in names) or THEMES
 
-        # Foreground (centered)
-        fg_rect = slide.foreground.get_rect(center=(sw // 2, sh // 2))
-        tmp.blit(slide.foreground, fg_rect)
 
-        # Caption (only present when filename starts with '$')
-        if slide.caption_surf is not None:
-            cap_y = sh - slide.caption_surf.get_height()
-            tmp.blit(slide.caption_surf, (0, cap_y))
+def parse_args() -> Config:
+    load_dotenv(APP_DIR / ".env")
+    defaults = Config()
+    if os.environ.get("PHOTOS_DIR"):
+        defaults.photos_dir = Path(os.environ["PHOTOS_DIR"]).expanduser()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "photos_dir",
+        nargs="?",
+        type=Path,
+        default=defaults.photos_dir,
+        help="folder of images; overrides PHOTOS_DIR in .env (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--theme",
+        metavar="NAME",
+        default=os.environ.get("HOLIDAY_THEME") or defaults.theme,
+        help=f"{', '.join(THEME_CHOICES)} (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        help=f"time per photo (default: {defaults.rotation_seconds}), or per theme in a demo (5)",
+    )
+    parser.add_argument("--demo", action="store_true", help="step through the holidays in HOLIDAYS")
+    parser.add_argument("--no-shuffle", action="store_true", help="show photos in name order")
+    args = parser.parse_args()
+    theme = args.theme.strip().lower()
+    if theme not in THEME_CHOICES:
+        parser.error(f"unknown theme {theme!r}; choose from {', '.join(THEME_CHOICES)}")
+    try:
+        holidays = parse_holidays(os.environ.get("HOLIDAYS", ""))
+    except ValueError as error:
+        parser.error(str(error))
+    seconds = args.seconds
+    if seconds is None:
+        seconds = 5 if args.demo else defaults.rotation_seconds
+    return Config(
+        photos_dir=args.photos_dir,
+        theme=theme,
+        holidays=holidays,
+        demo=args.demo,
+        rotation_seconds=seconds,
+        shuffle=not args.no_shuffle,
+    )
 
-        # Apply alpha to entire surface
-        tmp.set_alpha(alpha)
-        self.screen.blit(tmp, (0, 0))
+
+def main():
+    config = parse_args()
+    log_file = RotatingFileHandler(LOG_FILE, maxBytes=500_000, backupCount=1, encoding="utf-8")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.StreamHandler(), log_file],
+    )
+    faulthandler.enable(log_file.stream)  # Log native crashes too
+    log.info("Starting with photos from %s", config.photos_dir)
+    try:
+        Slideshow(config).run()
+    except SystemExit as error:
+        log.error("%s", error)
+        raise SystemExit(1) from None
+    except Exception:
+        log.exception("Crashed")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
-    app = Slideshow()
-    app.run()
+    main()

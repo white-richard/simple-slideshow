@@ -1,34 +1,40 @@
 # simple-slideshow
 
-A fullscreen photo slideshow that displays images from a directory, automatically advancing on a timer with smooth crossfade transitions.
+A fullscreen photo slideshow with crossfades, captions and holiday themes.
 
-## Installation
+## Setup
 
 ```bash
 uv sync
+cp .env.example .env   # then set your photo folder
+uv run simple-slideshow.py
 ```
 
-## Usage
+## Settings
 
-Place images in the `photos/` directory, then run:
+In `.env`:
+
+| Setting         | Value                                                  |
+| --------------- | ------------------------------------------------------ |
+| `PHOTOS_DIR`    | Photo folder (default `photos`)                        |
+| `HOLIDAY_THEME` | `auto` (by date, default), `off`, or a name from below |
+| `HOLIDAYS`      | Holidays to use, comma-separated (default all)         |
+
+To override them for one run:
 
 ```bash
-python simple-slideshow.py
+uv run simple-slideshow.py ~/Pictures --theme christmas --seconds 15 --no-shuffle
 ```
 
-## Captions
+To preview every holiday in `HOLIDAYS`, 5 seconds each:
 
-A caption badge is shown at the bottom of an image when its filename begins with `$`. The `$` is stripped from the displayed text.
+```bash
+uv run simple-slideshow.py --demo
+```
 
-| Filename           | Caption shown  |
-| ------------------ | -------------- |
-| `$golden_gate.jpg` | `golden gate`  |
-| `sunset.jpg`       | _(no caption)_ |
+`T` skips to the next one, `P` pauses, and the arrows change the photo.
 
-Long captions are fitted automatically: the font shrinks from `caption_font_size`
-down to `caption_min_font_size`, and the text wraps onto up to `caption_max_lines`
-lines. A caption too long even for that is truncated with an ellipsis, so it is
-never clipped by the edge of the bar.
+Timing and caption settings are in `Config` in `simple-slideshow.py`.
 
 ## Controls
 
@@ -38,13 +44,56 @@ never clipped by the edge of the bar.
 | `←`           | Previous slide    |
 | `P`           | Pause / resume    |
 | `F`           | Toggle fullscreen |
+| `T`           | Next theme        |
 | `Esc` / `Q`   | Quit              |
 
-## Configuration
+## Captions
 
-Settings can be changed by editing the `Config` dataclass at the top of `simple-slideshow.py`:
+Start a filename with `$` to caption it: `$golden_gate.jpg` shows "golden gate".
 
-## Fonts
+## Holidays
 
-IBM Plex Sans by IBM — licensed under the SIL Open Font License 1.1.
-https://github.com/IBM/plex
+| Name               | Auto dates                     |
+| ------------------ | ------------------------------ |
+| `new-year`         | Dec 26 – Jan 1                 |
+| `lunar-new-year`   | Week before                    |
+| `mardi-gras`       | 4 days before                  |
+| `valentines`       | Feb 8 – 14                     |
+| `st-patricks`      | Mar 11 – 17                    |
+| `easter`           | Week before                    |
+| `mothers-day`      | 2 days before                  |
+| `memorial-day`     | 3 days before                  |
+| `juneteenth`       | Jun 17 – 19                    |
+| `fathers-day`      | 2 days before                  |
+| `independence-day` | Jun 28 – Jul 4                 |
+| `labor-day`        | 3 days before                  |
+| `halloween`        | Oct 1 – 31                     |
+| `diwali`           | Week before                    |
+| `veterans-day`     | Nov 9 – 11                     |
+| `thanksgiving`     | Week before                    |
+| `hanukkah`         | First evening through last day |
+| `christmas`        | Dec 1 – 25                     |
+
+Each runs through the holiday itself. If two overlap, the one that ends sooner shows. Add or edit themes in `themes.py`.
+
+## Ubuntu
+
+To stop update popups, run this, then log out and in:
+
+```bash
+mkdir -p ~/.config/autostart
+cp /etc/xdg/autostart/update-notifier.desktop ~/.config/autostart/
+echo "Hidden=true" >> ~/.config/autostart/update-notifier.desktop
+```
+
+If the slideshow closes by itself, check `slideshow.log`.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+## Font
+
+[IBM Plex Sans](https://github.com/IBM/plex), SIL Open Font License 1.1.

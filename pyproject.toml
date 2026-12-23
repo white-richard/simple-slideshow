@@ -1,7 +1,3 @@
-[build-system]
-requires = ["setuptools>=61", "wheel"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "simple-slideshow"
 version = "1.0.0"
@@ -10,16 +6,25 @@ readme = "README.md"
 requires-python = ">=3.14"
 license = { file = "LICENSE" }
 classifiers = [
-"Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
     "pygame",
     "Pillow",
-    "python-lsp-server",
+    "python-dotenv",
 ]
 
 [project.urls]
 "Homepage" = "https://github.com/white-richard/simple-slideshow"
 
-[tool.setuptools.packages.find]
-exclude = ["fonts*", "photos*"]
+[dependency-groups]
+dev = [
+    "pytest",
+    "python-lsp-server",
+]
+
+[tool.uv]
+package = false  # Run as a script, not installed
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
