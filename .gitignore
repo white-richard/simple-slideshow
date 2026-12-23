@@ -218,4 +218,7 @@ __marimo__/
 
 # Personal photos
 /photos/
+
+# Local scripts
+/tmp/
 slideshow.log*
