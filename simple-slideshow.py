@@ -37,6 +37,7 @@ class Config:
     photos_dir: Path = Path("photos")
     theme: str = "auto"  # "auto", "off" or a holiday name
     holidays: tuple[Theme, ...] = THEMES  # Used by auto and the T key
+    monitor: int = 1  # 1 is the first monitor
     demo: bool = False  # Step through the holidays
     rotation_seconds: float = 10
     shuffle: bool = True
@@ -48,18 +49,26 @@ class Config:
     background_blur_radius: int = 30
 
 
+def find_photos(directory: Path) -> list[Path]:
+    """Return the supported images in directory, or [] if it can't be read."""
+    try:
+        return sorted(
+            p
+            for p in directory.iterdir()
+            if p.suffix.lower() in SUPPORTED_EXTENSIONS and not p.name.startswith(".")
+        )
+    except OSError:
+        return []
+
+
 def scan_photos(directory: Path) -> list[Path]:
     """Return a sorted list of the supported images in directory."""
     if not directory.is_dir():
         raise SystemExit(f"Photos directory not found: {directory} (set PHOTOS_DIR in .env)")
-    paths = [
-        p
-        for p in directory.iterdir()
-        if p.suffix.lower() in SUPPORTED_EXTENSIONS and not p.name.startswith(".")
-    ]
+    paths = find_photos(directory)
     if not paths:
         raise SystemExit(f"No supported images found in {directory}")
-    return sorted(paths)
+    return paths
 
 
 def caption_from_path(path: Path) -> str | None:
@@ -248,6 +257,7 @@ class Slideshow:
     def __init__(self, config: Config | None = None):
         self.config = config or Config()
         self.paths = scan_photos(self.config.photos_dir)
+        self.known = set(self.paths)
         if self.config.shuffle:
             random.shuffle(self.paths)
 
@@ -255,8 +265,12 @@ class Slideshow:
         os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
         pygame.init()
         pygame.display.set_caption("Slideshow")
-        info = pygame.display.Info()
-        self.fullscreen_size = (info.current_w, info.current_h)
+        monitors = pygame.display.get_desktop_sizes()
+        self.monitor = self.config.monitor - 1
+        if self.monitor not in range(len(monitors)):
+            log.warning("Monitor %d not found; using 1", self.config.monitor)
+            self.monitor = 0
+        self.fullscreen_size = monitors[self.monitor]
         self.fullscreen = False
         self._toggle_fullscreen()
         self.clock = pygame.time.Clock()
@@ -356,6 +370,22 @@ class Slideshow:
         self.transition_start = self.slide_start = time.monotonic()
         self._preload_next()
 
+    def _rescan(self):
+        """Pick up photos added to or removed from the folder. New ones show next."""
+        found = set(find_photos(self.config.photos_dir))
+        if not found or found == self.known:
+            return
+        current = self.paths[self.index]
+        new = sorted(found - self.known)
+        self.known = found
+        self.paths = [p for p in self.paths if p in found or p == current]
+        self.index = self.paths.index(current)
+        self.paths[self.index + 1 : self.index + 1] = new
+        if not self.config.shuffle:
+            self.paths.sort()
+            self.index = self.paths.index(current)
+        log.info("Photo folder changed: %d new, %d in total", len(new), len(found))
+
     def _refresh(self):
         """Re-render everything on screen after the theme or window size changes."""
         self.previous = None
@@ -422,9 +452,13 @@ class Slideshow:
     def _toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
         if self.fullscreen:
-            self.screen = pygame.display.set_mode(self.fullscreen_size, pygame.FULLSCREEN)
+            self.screen = pygame.display.set_mode(
+                self.fullscreen_size, pygame.FULLSCREEN, display=self.monitor
+            )
         else:
-            self.screen = pygame.display.set_mode(WINDOWED_SIZE, pygame.RESIZABLE)
+            self.screen = pygame.display.set_mode(
+                WINDOWED_SIZE, pygame.RESIZABLE, display=self.monitor
+            )
         pygame.mouse.set_visible(not self.fullscreen)
 
     def _update(self, dt: float):
@@ -451,6 +485,7 @@ class Slideshow:
             else:
                 if self.auto_theme:
                     self._set_theme(theme_for(date.today(), self.config.holidays))
+                self._rescan()
                 self._go(+1)
 
         if self.decorations:
@@ -513,6 +548,12 @@ def parse_args() -> Config:
         type=float,
         help=f"time per photo (default: {defaults.rotation_seconds}), or per theme in a demo (5)",
     )
+    parser.add_argument(
+        "--monitor",
+        type=int,
+        default=os.environ.get("MONITOR") or defaults.monitor,
+        help="monitor number (default: %(default)s)",
+    )
     parser.add_argument("--demo", action="store_true", help="step through the holidays in HOLIDAYS")
     parser.add_argument("--no-shuffle", action="store_true", help="show photos in name order")
     args = parser.parse_args()
@@ -530,6 +571,7 @@ def parse_args() -> Config:
         photos_dir=args.photos_dir,
         theme=theme,
         holidays=holidays,
+        monitor=args.monitor,
         demo=args.demo,
         rotation_seconds=seconds,
         shuffle=not args.no_shuffle,

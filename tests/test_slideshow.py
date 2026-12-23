@@ -136,6 +136,26 @@ def test_photos_folder_dropping_out_does_not_close_the_app(photos, start):
     assert "".join(seen) == "bcab"
 
 
+@pytest.mark.parametrize("shuffle", [True, False])
+def test_folder_changes_are_picked_up(photos, start, shuffle):
+    (photos / "c.png").rename(photos / "hidden.txt")
+    (photos / "bad.png").write_text("not an image")
+    show = start(photos, shuffle=shuffle, rotation_seconds=0)
+    show.config.transition_duration = 0
+    for _ in range(4):
+        show._update(0)
+    assert {p.stem for p in show.paths} == {"a", "b"}
+
+    (photos / "hidden.txt").rename(photos / "c.png")
+    (photos / "a.png").unlink()
+    seen = []
+    for _ in range(5):
+        show._update(0)
+        seen.append(shown(show))
+    assert set(seen[1:]) == {"b", "c"}
+    assert {p.stem for p in show.paths} == {"b", "c"}  # The bad file isn't retried
+
+
 def test_photos_dir_setting(monkeypatch, tmp_path):
     (tmp_path / ".env").write_text('PHOTOS_DIR="~/One Drive/Pics"\n')
     monkeypatch.setattr(app, "APP_DIR", tmp_path)
@@ -196,6 +216,14 @@ def test_demo_steps_through_selected_holidays(photos, start):
         seen.append(show.theme.name)
     assert seen == ["halloween", "christmas", "halloween", "christmas"]
     assert shown(show) == "a"  # The photo stays put
+
+
+def test_monitor_setting(photos, start, monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "APP_DIR", tmp_path)
+    monkeypatch.setenv("MONITOR", "2")
+    monkeypatch.setattr("sys.argv", ["slideshow"])
+    assert app.parse_args().monitor == 2
+    assert start(photos, monitor=9).monitor == 0  # Unplugged: fall back to the first
 
 
 def test_every_theme_draws(photos, start):

@@ -19,6 +19,7 @@ In `.env`:
 | `PHOTOS_DIR`    | Photo folder (default `photos`)                        |
 | `HOLIDAY_THEME` | `auto` (by date, default), `off`, or a name from below |
 | `HOLIDAYS`      | Holidays to use, comma-separated (default all)         |
+| `MONITOR`       | Monitor number (default `1`)                           |
 
 To override them for one run:
 
